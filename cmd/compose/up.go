@@ -62,6 +62,7 @@ type upOptions struct {
 	watch                 bool
 	navigationMenu        bool
 	navigationMenuChanged bool
+	pollInterval          time.Duration
 }
 
 func (opts upOptions) apply(project *types.Project, services []string) (*types.Project, error) {
@@ -111,7 +112,7 @@ func (opts upOptions) OnExit() api.Cascade {
 }
 
 func upCommand(p *ProjectOptions, dockerCli command.Cli, backendOptions *BackendOptions) *cobra.Command {
-	up := upOptions{}
+	up := upOptions{composeOptions: &composeOptions{ProjectOptions: p}}
 	create := createOptions{}
 	build := buildOptions{ProjectOptions: p}
 	upCmd := &cobra.Command{
@@ -173,6 +174,8 @@ func upCommand(p *ProjectOptions, dockerCli command.Cli, backendOptions *Backend
 	flags.BoolVar(&up.wait, "wait", false, "Wait for services to be running|healthy. Implies detached mode.")
 	flags.IntVar(&up.waitTimeout, "wait-timeout", 0, "Maximum duration in seconds to wait for the project to be running|healthy")
 	flags.BoolVarP(&up.watch, "watch", "w", false, "Watch source code and rebuild/refresh containers when files are updated.")
+	flags.DurationVar(&up.pollInterval, "poll-interval", 0,
+		"Periodically re-check Compose source files (and remote refs) and re-apply on change. Spawns a background daemon. 0 disables.")
 	flags.BoolVar(&up.navigationMenu, "menu", false, "Enable interactive shortcuts when running attached. Incompatible with --detach. Can also be enable/disable by setting COMPOSE_MENU environment var.")
 	flags.BoolVarP(&create.AssumeYes, "yes", "y", false, `Assume "yes" as answer to all prompts and run non-interactively`)
 	flags.SetNormalizeFunc(func(f *pflag.FlagSet, name string) pflag.NormalizedName {
@@ -224,6 +227,9 @@ func validateFlags(up *upOptions, create *createOptions) error {
 	}
 	if create.noBuild && up.watch {
 		return fmt.Errorf("--no-build and --watch are incompatible")
+	}
+	if up.pollInterval > 0 && up.pollInterval < time.Second {
+		return fmt.Errorf("--poll-interval must be at least 1s")
 	}
 	return nil
 }
@@ -335,7 +341,25 @@ func runUp(
 	if upOptions.waitTimeout > 0 {
 		timeout = time.Duration(upOptions.waitTimeout) * time.Second
 	}
-	return backend.Up(ctx, project, api.UpOptions{
+
+	// In attached mode, the poll daemon must be running while the
+	// foreground process streams logs (so source changes during the
+	// run are still picked up). Spawn it before backend.Up and tear
+	// it down when this function returns. In detached mode we spawn
+	// after Up succeeds so the daemon takes over once the parent
+	// returns control to the user.
+	if upOptions.pollInterval > 0 && !upOptions.Detach {
+		if err := startPollDaemon(dockerCli, upOptions.ProjectOptions, project, services, upOptions.pollInterval); err != nil {
+			return err
+		}
+		defer func() {
+			if _, err := killStaleDaemon(project.Name); err != nil {
+				logrus.Warnf("could not stop poll daemon: %v", err)
+			}
+		}()
+	}
+
+	if err := backend.Up(ctx, project, api.UpOptions{
 		Create: create,
 		Start: api.StartOptions{
 			Project:        project,
@@ -349,7 +373,30 @@ func runUp(
 			Services:       services,
 			NavigationMenu: upOptions.navigationMenu && display.Mode != "plain" && dockerCli.In().IsTerminal(),
 		},
-	})
+	}); err != nil {
+		return err
+	}
+
+	if upOptions.pollInterval > 0 && upOptions.Detach {
+		if err := startPollDaemon(dockerCli, upOptions.ProjectOptions, project, services, upOptions.pollInterval); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// startPollDaemon kills any existing poll daemon for the project and
+// spawns a fresh one, printing the PID and log path to stderr.
+func startPollDaemon(dockerCli command.Cli, opts *ProjectOptions, project *types.Project, services []string, interval time.Duration) error {
+	if _, err := killStaleDaemon(project.Name); err != nil {
+		logrus.Warnf("could not kill stale poll daemon: %v", err)
+	}
+	pid, logPath, err := spawnPollDaemon(opts, project, services, interval)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(dockerCli.Err(), "Polling source for changes (pid %d, log: %s)\n", pid, logPath)
+	return nil
 }
 
 func setServiceScale(project *types.Project, name string, replicas int) error {

@@ -84,6 +84,12 @@ func runDown(ctx context.Context, dockerCli command.Cli, backendOptions *Backend
 		return err
 	}
 
+	if pid, err := killStaleDaemon(name); err != nil {
+		logrus.Warnf("could not stop poll daemon: %v", err)
+	} else if pid != 0 {
+		_, _ = fmt.Fprintf(dockerCli.Err(), "Stopping poll daemon (%d)... done\n", pid)
+	}
+
 	var timeout *time.Duration
 	if opts.timeChanged {
 		timeoutValue := time.Duration(opts.timeout) * time.Second
